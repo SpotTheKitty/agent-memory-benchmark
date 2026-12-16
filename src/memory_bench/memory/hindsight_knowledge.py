@@ -9,6 +9,7 @@ Configuration:
   HINDSIGHT_KNOWLEDGE_BANK  with --skip-ingestion: search this existing bank instead of the
                             one the previous run of this split recorded
   AMB_KNOWLEDGE_SEARCH_CONCURRENCY / AMB_KNOWLEDGE_UPLOAD_CONCURRENCY   requests in flight (4 / 4)
+  AMB_KNOWLEDGE_RERANK      off: search without the reranker (default on)
   AMB_KNOWLEDGE_BANK_CONFIG  JSON of ingest overrides set on each new bank before its first upload,
                             e.g. {"text_passage_tokens": 2048}
 
@@ -59,6 +60,13 @@ Published runs (one run each, not averaged over repeats):
     uv run amb run --dataset recall-eval --split <split> --memory hindsight-knowledge --name hindsight-kb
   The reranker moves single questions between runs: at 4,096 tokens, the same bank and settings put the first gold
   message at hit 1 for 122 and for 109 of funes-memory's 240 questions, and found the same 184.
+
+``hindsight-kb`` / ``hindsight-kb-no-reranker`` (RELEVER)
+  Server: Hindsight Cloud dev, stock knowledge-bank settings. All 1,080,071 paragraphs in one bank, each
+  as one text document (the text starts with its article title); ingested 2026-12-16 in about 2.7 hours
+  (the dev embedder indexed about 110 paragraphs a second), none failed. Searched the same day at budget
+  high (the top 500), with the reranker on, and again with AMB_KNOWLEDGE_RERANK=off:
+    uv run amb run --dataset relever --split relever --memory hindsight-knowledge --name hindsight-kb
 """
 
 from __future__ import annotations
@@ -84,6 +92,7 @@ PREFIX = "/v1/default/knowledge-banks"
 SEARCH_CONCURRENCY = int(os.getenv("AMB_KNOWLEDGE_SEARCH_CONCURRENCY", "4"))
 UPLOAD_CONCURRENCY = int(os.getenv("AMB_KNOWLEDGE_UPLOAD_CONCURRENCY", "4"))
 SEARCH_RETRIES = 3
+RERANK = os.getenv("AMB_KNOWLEDGE_RERANK", "on") != "off"
 #: Waits on a 429 before a call gives up: with the 30 s cap, about seven minutes of throttling.
 RATE_LIMIT_RETRIES = 20
 #: The search budget asked for: the API's largest, so every ranked candidate comes back.
@@ -163,14 +172,18 @@ class KnowledgeApi:
                 break
         return docs
 
-    async def search(self, bank_id: str, query: str, top_k: int, max_tokens: int | None = None) -> list[Document]:
+    async def search(self, bank_id: str, query: str, top_k: int, max_tokens: int | None = None,
+                     depth: str | None = None) -> list[Document]:
         """The ``top_k`` best passages, as (document id, page). The API takes a token budget, not
         a count: by default ask for the deepest one and keep the ranks that are scored. With
-        ``max_tokens`` (a dataset scored on the returned text), search at that budget and keep the text."""
+        ``max_tokens`` (a dataset scored on the returned text), search at that budget and keep the text.
+        ``depth`` is the search's ``budget`` (low 50, mid 200, high 500 candidates); None: the server's mid."""
         budget = max_tokens or SCORING_BUDGET
-        # enable_reranking always on: a run measures the reranked search, so it asks for it rather than
-        # leaving it to the server's default.
-        body = {"query": query, "max_tokens": budget, "enable_reranking": True}
+        # enable_reranking asked for, not left to the server's default: a run measures the reranked
+        # search unless AMB_KNOWLEDGE_RERANK=off (the first-stage search alone).
+        body = {"query": query, "max_tokens": budget, "enable_reranking": RERANK}
+        if depth:
+            body["budget"] = depth
         raw = await self._call("POST", f"/{bank_id}/search", json=body)
         results = json.loads(raw)["results"][:top_k]
         return [
@@ -238,7 +251,8 @@ class HindsightKnowledgeMemoryProvider(MemoryProvider):
     variant = "knowledge"
     link = "https://github.com/vectorize-io/hindsight"
     concurrency = SEARCH_CONCURRENCY
-    #: Takes ``retrieval_filter``, only for ``max_tokens``: a dataset scored on the returned text.
+    #: Takes ``retrieval_filter``, only for ``max_tokens`` (a dataset scored on the returned text) and
+    #: ``budget`` (how deep the search ranks).
     supports_filters = True
 
     def __init__(self) -> None:
@@ -293,7 +307,8 @@ class HindsightKnowledgeMemoryProvider(MemoryProvider):
         # 503): a few retries keep one blip from failing a run; anything else still raises.
         for attempt in range(SEARCH_RETRIES + 1):
             try:
-                return await self._api().search(self._bank_id, query, k, (filters or {}).get("max_tokens")), None
+                f = filters or {}
+                return await self._api().search(self._bank_id, query, k, f.get("max_tokens"), f.get("budget")), None
             except (httpx.HTTPStatusError, httpx.TransportError) as exc:
                 status = getattr(getattr(exc, "response", None), "status_code", 503)
                 if attempt == SEARCH_RETRIES or status < 500:
