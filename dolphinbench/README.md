@@ -28,6 +28,7 @@ Claude subscription, one fresh container per test, and grades the judge checks w
 |---|---|---|
 | `hermes-hybrid` | `hindsight-hybrid` | Hindsight plugin 2.0.0: recall on the message injected, plus its tools |
 | `hermes-rawlog-log` | `rawlog-log` | Hatchery's raw log: the persona's messages in a SQLite log, read with its `log_*` tools (`harness/log_mcp.py`) |
+| `hermes-rawlog-hs` | `rawlog-hs` | the same log in a Hindsight session (bank `amb-hslog-<persona>`, `retain_extraction_mode: chunks`, no observations, no consolidation: no LLM), read with `log_search` (Hindsight's session search) and `log_read` (`harness/hs_sessions_mcp.py --kind log`); no SQL tools |
 
 (`hermes-inject`, `hermes-rawlog`, `hermes-default`, `hermes-none` map to the other set-ups in `isolated.py`.)
 
@@ -86,7 +87,18 @@ env "${HS_ENV[@]}" AMB_HS_EXTRA='{"recall_types": ["world", "experience", "obser
 # raw log (its toolsets are fixed: the apps and the log)
 AMB_TOOL_SEARCH=off uv run amb run --dataset dolphinbench --split morgan --memory hermes-rawlog-log \
   --name raw-log
+
+# raw log on Hindsight sessions: load the log into one session per persona (bank amb-hslog-<persona>, no LLM), then run
+HS_URL=$HINDSIGHT_HTTP_URL HS_KEY=$HINDSIGHT_HTTP_KEY uv run python dolphinbench/harness/hs_sessions_mcp.py \
+  seed-dolphin --life-sim $FORK/registry/personas/morgan/life_sim.yaml --bank amb-hslog-morgan
+AMB_TOOL_SEARCH=off uv run amb run --dataset dolphinbench --split morgan --memory hermes-rawlog-hs \
+  --name hindsight-sessions-search
 ```
+
+Each test's container can run as a pod instead of on the local Docker: `AMB_HERMES_BACKEND=kubernetes`,
+`AMB_HERMES_K8S_CONTEXT`, `AMB_HERMES_K8S_NAMESPACE` (default `amb`), `AMB_HERMES_IMAGE` (the image above, pushed
+where the cluster pulls from), and optionally `AMB_HERMES_K8S_NODE_SELECTOR` (JSON). The published
+`hindsight-sessions-search` runs did so; a loaded laptop makes Hermes' gateway miss its start deadline.
 
 `DOLPHINBENCH_MODEL` sets the agent model (default `claude-haiku-5-5`). Each row keeps the app calls,
 the judge's verdict (`db_passed_proxy`) and the settings the test ran with.

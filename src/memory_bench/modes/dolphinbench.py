@@ -29,7 +29,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _HARNESS = _REPO_ROOT / "dolphinbench" / "harness"
 _RUN_PY = _HARNESS / "run.py"
 # AMB memory name -> isolated.py set-up (agents/hermes.py SETUPS)
-SETUPS = {"hermes-hybrid": "hindsight-hybrid", "hermes-inject": "hindsight-context", "hermes-rawlog-log": "rawlog-log",
+SETUPS = {"hermes-hybrid": "hindsight-hybrid", "hermes-inject": "hindsight-context", "hermes-rawlog-log": "rawlog-log", "hermes-rawlog-hs": "rawlog-hs",
           "hermes-rawlog": "rawlog", "hermes-default": "default", "hermes-none": "none"}
 
 
@@ -73,6 +73,11 @@ class DolphinBenchMode(ResponseMode):
             result = await asyncio.to_thread(self._run_isolated, meta, SETUPS[memory.name])
         else:
             raise ValueError(f"dolphinbench has no set-up for '{memory.name}': one of hermes-hindsight, {', '.join(SETUPS)}")
+        used = result.get("usage") or {}
+        result["meta"] = {"seconds": result.get("seconds"), "cost_usd": used.get("estimated_cost_usd"),
+                          "input_tokens": used.get("input_tokens"), "output_tokens": used.get("output_tokens"),
+                          "cache_read_tokens": used.get("cache_read_tokens"),
+                          "cache_write_tokens": used.get("cache_write_tokens"), "memory_calls": result.get("memory_calls")}
         return AnswerResult(
             answer=result.get("answer", ""),
             reasoning=json.dumps({"tools_called": result.get("tools_called")}),
@@ -96,6 +101,16 @@ class DolphinBenchMode(ResponseMode):
         return result
 
     def _run_isolated(self, meta: dict, setup: str) -> dict:
+        # Hermes' gateway can miss its start deadline on a loaded machine: the agent never ran, so run it again
+        for attempt in range(3):
+            try:
+                return self._run_isolated_once(meta, setup)
+            except RuntimeError as e:
+                if "Gateway starting" not in str(e) or attempt == 2:
+                    raise
+        raise AssertionError
+
+    def _run_isolated_once(self, meta: dict, setup: str) -> dict:
         fork = _fork_env()
         with tempfile.TemporaryDirectory(prefix="amb-dolphin-") as tmp:
             out = Path(tmp) / f"{meta['test_id']}.json"
